@@ -1,7 +1,6 @@
 // "clearworld" in the chat (also "clearworld peds", "clearworld cars"): deletes, once, the game's own people and
 // cars within 150 m, a few a frame. population.h lowers the densities and calls CLEAR_AREA, but people and parked cars
 // stay (8 to 32 people and 0 to 16 cars within 150 m, 2026-12-10); this is the hand that takes them away.
-// clear_world_every=N (seconds, 0 by default: off) runs it again every N seconds.
 //
 // Included inside vimp.cpp's namespace, after population.h (its pool walk and position reader).
 //
@@ -26,11 +25,11 @@
 // before and after counts within 150 m, one line per entity deleted (model, distance), what was skipped and why,
 // and every native that failed.
 //
-// world_sweep=N (seconds, 2 by default; 0: off): the same job, quietly, every
-// N s within world_sweep_radius (300 m), so the game's own people and cars that the densities, the population sphere
-// and CLEAR_AREA leave (22 to 39 people within 150 m after every clear on 2026-12-12; the sphere's id was -1) go
-// too, and every player sees the same world: players and their cars, and with the server's vimp_worldsync on the
-// people and traffic that are shared (those stay, and those near us we can still share). With a world of our own
+// The world sweep: the same job, quietly, every 2 s (kSweepEveryMs) within 300 m (kSweepRadius), so the game's own
+// people and cars that the densities, the population sphere and CLEAR_AREA leave (22 to 39 people within 150 m after
+// every clear on 2026-12-12; the sphere's id was -1) go too, and every player sees the same
+// world: players and their cars, and with the server's vimp_worldsync on the people and traffic that are shared (those
+// stay, and those near us we can still share). With a world of our own
 // (vimp_worldsync off and vimp_npc_dense or vimp_traffic_dense over 0) that kind is not swept. No chat lines and no line per entity: "world sweep:" every 60 s with
 // what it deleted (and the first failures). A clearworld typed in the chat takes over from a sweep under way.
 #pragma once
@@ -66,10 +65,11 @@ struct Job {
     const char* why = "";
 } g;
 
-uint64_t g_lastAuto = 0;
 bool g_refBroken = false;
 
-// world_sweep's totals, said every 60 s.
+constexpr uint64_t kSweepEveryMs = 2000;
+constexpr float kSweepRadius = 300.0f;  // metres around us
+// Its totals, said every 60 s.
 struct Sweep {
     uint64_t last = 0, saidAt = 0;
     int runs = 0, peds = 0, cars = 0, failed = 0, failSaid = 0;
@@ -85,17 +85,41 @@ bool refTable(uint32_t& capacity, uint32_t& used) {
            readU32(table + 0x10, used);
 }
 
-// Whether one more reference may be made. Said once each time a limit is reached.
+// The game's maker. Mode 0: only a reference the entity has; 2: else a new one.
+bool guardedRef(uintptr_t obj, Entity& out, int mode) {
+    out = Entity{};
+    const uintptr_t base = reinterpret_cast<uintptr_t>(vimp::host::gameBase());
+    if (!base || !obj) return false;
+    __try {
+        reinterpret_cast<void (*)(uintptr_t, Entity*, int)>(base + kMakeRefRva)(obj, &out, mode);
+        return out.valid();
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+
+// How many entities of a pool have a reference already; none is made.
+int refsOf(int type) {
+    int n = 0;
+    for (uintptr_t p : poolEntries(type, 8192)) {
+        Entity e;
+        n += guardedRef(p, e, 0);
+    }
+    return n;
+}
+
+// Whether one more reference may be made. Said once each time a limit is reached, with who holds them.
 bool refRoom(refbudget::For who) {
-    static bool saidOf[2] = {};
-    bool& said = saidOf[who == refbudget::For::List];
+    static bool saidOf[3] = {};
+    bool& said = saidOf[static_cast<int>(who)];
     uint32_t capacity = 0, used = 0;
     refTable(capacity, used);
     const uint32_t room = refbudget::room(capacity, used, who);
     if (!room && !said) {
         said = true;
-        logf("references: %u of %u in use: no new ones for %s until some are free", used, capacity,
-             who == refbudget::For::List ? "the objects of GetGamePool" : "the game's own entities");
+        logf("references: %u of %u in use (%d vehicles, %d people, %d objects): no new ones for %s until some are free", used, capacity,
+             refsOf(2), refsOf(3), refsOf(4),
+             who == refbudget::For::List      ? "the objects of GetGamePool"
+             : who == refbudget::For::Objects ? "objects near us"
+                                              : "the game's own entities");
     } else if (said && room > capacity / 8) {
         said = false;
     }
@@ -104,23 +128,33 @@ bool refRoom(refbudget::For who) {
 
 // The reference the entity has, else a new one while refRoom allows it.
 bool guardedMakeRef(uintptr_t obj, Entity& out, refbudget::For who = refbudget::For::Client) {
-    out = Entity{};
-    uintptr_t base = reinterpret_cast<uintptr_t>(vimp::host::gameBase());
-    if (!base || !obj) return false;
-    using Fn = void (*)(uintptr_t, Entity*, int);
-    __try {
-        const auto make = reinterpret_cast<Fn>(base + kMakeRefRva);
-        make(obj, &out, 0);  // only one it has
-        if (out.valid() || !refRoom(who)) return out.valid();
-        make(obj, &out, 2);
-        return out.valid();
-    } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+    return guardedRef(obj, out, 0) || (refRoom(who) && guardedRef(obj, out, 2));
 }
 
 // A reference for a pool pointer, checked both ways; false: not usable.
 bool refOf(uintptr_t obj, Entity& out, refbudget::For who = refbudget::For::Client) {
     if (!guardedMakeRef(obj, out, who)) return false;
     return resolveEntity(&out) == obj && ENTITY::DOES_ENTITY_EXIST(out);
+}
+
+struct ObjectAt {
+    uintptr_t ptr = 0;
+    float at[3] = {};
+    float d2 = 0;  // from us, squared
+};
+
+// The game's objects, the nearest first: they get a reference before the far ones when few are left.
+std::vector<ObjectAt> objectsByDistance(const float us[3]) {
+    std::vector<ObjectAt> out;
+    for (uintptr_t p : poolEntries(4, 8192)) {
+        ObjectAt o;
+        if (!population::entityPos(p, o.at[0], o.at[1], o.at[2])) continue;
+        o.ptr = p;
+        for (int i = 0; i < 3; ++i) o.d2 += (o.at[i] - us[i]) * (o.at[i] - us[i]);
+        if (std::isfinite(o.d2)) out.push_back(o);
+    }
+    std::sort(out.begin(), out.end(), [](const ObjectAt& a, const ObjectAt& b) { return a.d2 < b.d2; });
+    return out;
 }
 
 bool stillNew(uintptr_t p);  // below: a person made a moment ago, not judged yet
@@ -453,6 +487,8 @@ void doomStep(Ped me, uint64_t now) {
     for (int k = 0; k < 2; ++k) g_doom.late[k] = g_doom.again[k] = g_doom.back[k] = 0;
 }
 
+size_t peopleCount() { return poolEntries(3, 8192).size(); }
+
 // The people the game holds, for the log when it refuses one: copies and ours, a script's or marked for deletion, its own.
 std::string peopleHeld(Ped me) {
     int n = 0, kept = 0, mission = 0, own = 0, dead = 0, away = 0;
@@ -485,7 +521,8 @@ std::string peopleHeld(Ped me) {
 // deleted that same frame, wherever it is: no radius, so none is seen walking far off either. Up to kNewPerFrame a
 // frame; the rest the next. With people or traffic made and shared (vimp_worldsync) a new person is judged kNewPedWaitMs
 // later: it may be a driver not yet in its car, and the game takes most back at once (3 in 4 within 0.1 s of some 430 a
-// second on 2026-12-23). Until then nobody shares or sweeps it (stillNew). world_sweep stays for whatever this misses. "world sweep new:" every 60 s in the log.
+// second on 2026-12-23). Until then nobody shares or sweeps it (stillNew). world_sweep stays for whatever this misses.
+// "world sweep new:" every 60 s in the log.
 constexpr int kNewPerFrame = 16;
 constexpr uint64_t kNewPedWaitMs = 300;
 struct NewPeds {
@@ -597,7 +634,7 @@ void newPedsStep(Ped me, uint64_t now) {
 }
 
 // world_sweep_new for cars: a car the game makes, anywhere on the map, goes once it has been there kNewCarWaitMs.
-// The 2 s world_sweep only reaches world_sweep_radius (300 m), and the police cars, fire engines, ambulances and buses
+// The 2 s world_sweep only reaches kSweepRadius (300 m), and the police cars, fire engines, ambulances and buses
 // the game still sends out with its traffic off were seen driving about further off. Every frame the vehicle pool is
 // walked (pointers only); a pointer not there the frame before is new. After kNewCarWaitMs (our own copies and a
 // resource's CreateVehicle are made mission entities a few frames after they appear in the pool) it is deleted, with
@@ -800,27 +837,20 @@ void step(Ped me, uint64_t now) {
     }
     // world_sweep: the world up.
     bool up = me.valid() && !DLC::GET_IS_LOADING_SCREEN_ACTIVE() && vimp::gamehost::GameCamera::is_screen_faded_in();
-    if (g_cfg.worldSweep > 0 && up) {
+    if (up) {
         if (!g_sweep.last) g_sweep.last = g_sweep.saidAt = now;  // the first one N s after the world is up
-        if (now - g_sweep.last >= static_cast<uint64_t>(g_cfg.worldSweep) * 1000) {
+        if (now - g_sweep.last >= kSweepEveryMs) {
             g_sweep.last = now;
             const bool peds = !npcsync::local(), cars = !trafficsync::local();  // a world of our own stays
-            if (peds || cars) start(me, peds, cars, "world_sweep", g_cfg.worldSweepRadius, true);
+            if (peds || cars) start(me, peds, cars, "world_sweep", kSweepRadius, true);
         }
         if (now - g_sweep.saidAt >= 60000) {
             if (g_sweep.peds || g_sweep.cars || g_sweep.failed)
                 logf("world sweep: deleted %d people and %d cars within %.0f m in the last %llu s (%d sweeps, %d failed)",
-                     g_sweep.peds, g_sweep.cars, g_cfg.worldSweepRadius, (unsigned long long)((now - g_sweep.saidAt) / 1000),
+                     g_sweep.peds, g_sweep.cars, kSweepRadius, (unsigned long long)((now - g_sweep.saidAt) / 1000),
                      g_sweep.runs, g_sweep.failed);
             g_sweep.saidAt = now;
             g_sweep.peds = g_sweep.cars = g_sweep.failed = g_sweep.runs = 0;
-        }
-    }
-    if (g_cfg.clearWorldEvery > 0 && me.valid() && !DLC::GET_IS_LOADING_SCREEN_ACTIVE() && vimp::gamehost::GameCamera::is_screen_faded_in()) {
-        if (!g_lastAuto) g_lastAuto = now;  // the first one N s after the world is up
-        if (now - g_lastAuto >= static_cast<uint64_t>(g_cfg.clearWorldEvery) * 1000) {
-            g_lastAuto = now;
-            start(me, true, true, "clear_world_every");
         }
     }
 }

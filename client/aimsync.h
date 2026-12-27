@@ -1,7 +1,7 @@
 // A copy that aims and fires like its player (aim.h decides): while its player aims, or for a moment after a shot,
 // the copy raises its weapon at that point with the game's weapon task (standing) or the walk-while-aiming task
 // (walking, in place of the walk order, toward the same goal). Its bullets leave the muzzle of the weapon in its hand.
-// vimp.ini: aim_sync=1 (default; 0: the copy is only turned to the aim, as before). A standing copy fires its own
+// A standing copy fires its own
 // weapon with the weapon task (the game's firing animation, muzzle flash and recoil) instead of our bullet; while it
 // does, our ped cannot be damaged by the copies' group here (animsync.h's melee guard), since its player's game
 // reports the real hits. Included by vimp.cpp inside its namespace, after
@@ -34,10 +34,6 @@ struct Counts { uint32_t stand = 0, walk = 0, ended = 0, fired = 0, failed = 0, 
 bool on() {
     if (g_on >= 0) return g_on == 1;
     g_on = 0;
-    if (!g_cfg.aimSync) {
-        logf("aim: off: aim_sync=0 (an aiming copy is only turned to its player's aim)");
-        return false;
-    }
     g_haveWeaponTask = vimp::gamehost::has_native({kTaskShootWithWeapon}) != FALSE;
     g_haveWalkAim = vimp::gamehost::has_native({kGoToWhileAiming}) != FALSE;
     g_haveMuzzle = vimp::gamehost::has_native({kWeaponEntity}) != FALSE && vimp::gamehost::has_native({kBoneIndexByName}) != FALSE && vimp::gamehost::has_native({kBonePosition}) != FALSE;
@@ -46,7 +42,7 @@ bool on() {
         return false;
     }
     g_on = 1;
-    logf("aim: on (aim_sync=1): an aiming copy raises its weapon at its player's aim (weapon task %s, walk-while-aiming "
+    logf("aim: on: an aiming copy raises its weapon at its player's aim (weapon task %s, walk-while-aiming "
          "task %s); bullets leave the weapon's muzzle: %s; a standing copy fires its own weapon",
          g_haveWeaponTask ? "found" : "NOT in this game", g_haveWalkAim ? "found" : "NOT in this game",
          g_haveMuzzle ? "yes" : "no (natives not in this game: from the gun hand)");
@@ -233,6 +229,7 @@ bool frame(uint16_t id, Remote& rm, const follow::Step& o, const float cur[3], c
         const bool standing = rm.aimState.on ? !rm.aimState.walking : rm.follow.standing;
         if (throwing(rm, now) && throwsync::throwHolds(now - rm.throwAt, standing)) return true;
         rm.throwAt = 0;
+        rm.aimCheckAt = now;  // the throw ended its aim: looked at now, not up to 2 s later with its gun down
     }
     if (rm.reloadPed != rm.ped || rm.dead) rm.reloadAt = 0;
     if (rm.reloadAt) {
@@ -250,6 +247,7 @@ bool frame(uint16_t id, Remote& rm, const follow::Step& o, const float cur[3], c
         }
         if (aim::reloadHolds(since, standing, reloading)) return rm.aimState.on;
         rm.reloadAt = 0;
+        rm.aimCheckAt = now;  // the same after a reload
     }
     aim::Input in;
     aim::inputFrom(arm::normalize(rm.weapon) != 0, rm.aiming, rm.aimAt, rm.aimAtWhen, rm.shotAt, rm.shotAtWhen, in);
@@ -277,7 +275,7 @@ bool frame(uint16_t id, Remote& rm, const follow::Step& o, const float cur[3], c
                 rm.aimState.given = 0;
                 bb(id, "aim-miss");
             }
-            rm.aimCheckAt = now + 2000;  // looked at again while it aims
+            rm.aimCheckAt = now + (active ? 2000 : 500);  // looked at again while it aims, sooner when it did not
         }
     }
     // Walking while it aims: like walk_order=straight, one order far along its player's way (4 m past its pose) at the
@@ -306,6 +304,9 @@ bool frame(uint16_t id, Remote& rm, const follow::Step& o, const float cur[3], c
         uint64_t since = now - rm.aimWalkAt;
         bool stuck = since > 300 && ENTITY::GET_ENTITY_SPEED(rm.ped) < 0.3f;
         walkOrder = !rm.aimWalkAt || stuck || aim::runOrderDue(cls, rm.aimWalkClass, cosA, left < 2.0f, since);
+    } else if (walkOrder && moving && rm.aimState.on && rm.aimState.walking) {
+        // To the spot its player stands at: not the same one 5 times a second (settle.h).
+        walkOrder = settle::aimWalkAgain(rm.aimSpotAt != 0, now - rm.aimSpotAt, std::hypot(o.goal[0] - rm.aimSpot[0], o.goal[1] - rm.aimSpot[1]));
     }
     bool wasOn = rm.aimState.on;
     // A walking aim order is renewed for a 20 degree turn of the aim after 6 frames; a standing one for ~3 degrees after 300 ms.
@@ -347,6 +348,9 @@ bool frame(uint16_t id, Remote& rm, const follow::Step& o, const float cur[3], c
             rm.aimState.given = 0;
             break;
         }
+        rm.aimSpotAt = farGoal ? 0 : now;
+        rm.aimSpot[0] = goal[0];
+        rm.aimSpot[1] = goal[1];
         bb(id, "aim-walk", goal, blend);
         bool ok = walkAimTask(rm.ped, goal, at, blend);
         ++rm.sync.aimOrders;
